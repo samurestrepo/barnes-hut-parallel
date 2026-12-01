@@ -4,6 +4,7 @@
  *   ./c_omp/bh_omp --input data/corner_N20000_s42.txt --steps 20 --dt 2.5e-4 --workers 4 --out /tmp/o
  *   OMP_SCHEDULE="static" ./c_omp/bh_omp ...        <- cambia el reparto de fuerzas SIN recompilar
  *   python common/verify.py correr --cmd "./c_omp/bh_omp" --workers 4
+ *   CUADROS=10 ./c_omp/bh_omp ...                    <- graba la simulación para visor/visor.html
  *
  * Qué se paraleliza (marcas PARALELO) y qué queda secuencial:
  *   caja .............. parallel for con reduction(min/max)
@@ -18,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "../c_core/bh_core.h"
+#include "cuadros.h"
 
 /* ------------------------------------------------------------ perillas de la demo */
 /* Reparto de las fuerzas si no se define OMP_SCHEDULE. dynamic porque una partícula
@@ -36,18 +38,21 @@ typedef struct {
     double *segundos;        /* tiempo ocupado en fuerzas */
     long   *interacciones;   /* trabajo real en fuerzas */
     long   *construidas;     /* partículas puestas en hojas por este hilo (reparto del árbol) */
+    unsigned char *dueno;    /* dueno[i] = hilo que calculó la fuerza de la partícula i (orden Morton);
+                              * solo lo usa el visor para pintar cada partícula del color de su hilo */
 } PorHilo;
 
 /* ============================================================ configuración */
 
-static PorHilo configurar_hilos(int workers) {
+static PorHilo configurar_hilos(int workers, int n) {
     omp_set_num_threads(workers);
     if (getenv("OMP_SCHEDULE") == NULL)                     /* respeta la variable si existe */
         omp_set_schedule(SCHEDULE_POR_DEFECTO, CHUNK_POR_DEFECTO);
-    PorHilo h = {workers, NULL, NULL, NULL};
+    PorHilo h = {workers, NULL, NULL, NULL, NULL};
     h.segundos      = calloc(workers, sizeof(double));
     h.interacciones = calloc(workers, sizeof(long));
     h.construidas   = calloc(workers, sizeof(long));
+    h.dueno         = calloc(n, 1);
     return h;
 }
 
@@ -170,8 +175,10 @@ static void fuerzas_omp(const Arbol *a, Particulas *p, double theta, double eps,
          * schedule(runtime) lee OMP_SCHEDULE: static, dynamic,64, guided...
          * nowait: cada hilo mide cuándo terminó SU parte, así se ve el desbalance. */
         #pragma omp for schedule(runtime) nowait
-        for (int i = 0; i < p->n; i++)
+        for (int i = 0; i < p->n; i++) {
             mias += aceleracion_de(a, p, i, theta, eps, &p->ax[i], &p->ay[i], &p->az[i]);
+            h->dueno[i] = (unsigned char)yo;    /* cada i lo escribe un solo hilo: sin carrera */
+        }
         h->segundos[yo] += omp_get_wtime() - t0;
         h->interacciones[yo] += mias;
     }   /* SINCRONIZACIÓN: barrera implícita al cerrar parallel: todas las fuerzas listas. */
@@ -221,6 +228,19 @@ static void paso(Particulas *p, Arbol *arbol, const Parametros *par, Tiempos *t,
     t->integracion += omp_get_wtime() - t0;
 }
 
+/* Texto del reparto de fuerzas para el visor: "omp static", "omp dynamic,64"... */
+static const char *nombre_del_reparto(void) {
+    static char texto[32];
+    omp_sched_t tipo; int chunk;
+    omp_get_schedule(&tipo, &chunk);
+    tipo &= ~omp_sched_monotonic;   /* OMP_SCHEDULE=static llega con la marca "monotonic": se quita */
+    const char *nombre = tipo == omp_sched_static ? "static" : tipo == omp_sched_dynamic ? "dynamic"
+                       : tipo == omp_sched_guided ? "guided" : "auto";
+    if (chunk > 0) snprintf(texto, sizeof texto, "omp %s,%d", nombre, chunk);
+    else           snprintf(texto, sizeof texto, "omp %s", nombre);
+    return texto;
+}
+
 /* PREFIJO_workers.csv: un hilo por fila. Si los segundos o las interacciones difieren
  * mucho entre hilos, el reparto está desbalanceado. */
 static void escribir_hilos(const char *prefijo, const PorHilo *h) {
@@ -236,26 +256,34 @@ static void escribir_hilos(const char *prefijo, const PorHilo *h) {
 
 int main(int argc, char **argv) {
     Parametros par = leer_parametros(argc, argv);
-    PorHilo h = configurar_hilos(par.workers);
     Tiempos t = {0};
     Arbol arbol = {0};
     double inicio = omp_get_wtime();
 
     Particulas p = leer_particulas(par.entrada);
     t.lectura = omp_get_wtime() - inicio;
+    PorHilo h = configurar_hilos(par.workers, p.n);
+    Cuadros cuadros = cuadros_abrir(par.salida, p.n, par.workers, par.dt, nombre_del_reparto());
 
     calcular_fuerzas(&p, &arbol, &par, &t, &h);   /* aceleraciones del paso 0 */
     escribir_aceleraciones(par.salida, &p);
-    for (int s = 0; s < par.pasos; s++)
+    cuadros_quizas(&cuadros, 0, &p, h.dueno, h.segundos);
+    for (int s = 0; s < par.pasos; s++) {
         paso(&p, &arbol, &par, &t, &h);
+        cuadros_quizas(&cuadros, s + 1, &p, h.dueno, h.segundos);
+    }
+    cuadros_cerrar(&cuadros);
 
-    t.total = omp_get_wtime() - inicio;          /* comunicacion = 0: memoria compartida */
+    /* comunicacion = 0: memoria compartida. Grabar cuadros no es parte del algoritmo:
+     * se descuenta para que el total sea el mismo con y sin CUADROS. */
+    t.total = omp_get_wtime() - inicio - cuadros.segundos;
     escribir_estado_final(par.salida, &p);
     escribir_tiempos(par.salida, &t);
     escribir_hilos(par.salida, &h);
     printf("N = %d, pasos = %d, hilos = %d, theta = %g, nodos = %d, total = %.3f s\n",
            p.n, par.pasos, par.workers, par.theta, arbol.n_nodos, t.total);
     liberar_arbol(&arbol);
+    free(h.dueno);
     liberar_particulas(&p);
     return 0;
 }

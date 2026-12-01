@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Visor Barnes-Hut</title>
+<!--
+  Visor de la simulación grabada por las versiones paralelas (formato en visor/FORMATO.md).
+  Funciona SIN internet: ábrelo con doble clic y arrastra uno o dos archivos *_cuadros.bin.
+  Cada partícula se pinta del color del hilo (OpenMP) o rango (MPI) que calculó su fuerza;
+  las barras muestran cuántos segundos trabajó cada uno desde el cuadro anterior.
+-->
+<style>
+  :root {
+    --fondo: #0d1117; --panel: #161b22; --borde: #30363d;
+    --texto: #e6edf3; --tenue: #8b949e; --acento: #58a6ff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--fondo); color: var(--texto);
+         font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center;
+           padding: 10px 16px; border-bottom: 1px solid var(--borde); }
+  header h1 { font-size: 16px; margin: 0 12px 0 0; font-weight: 600; }
+  button, select { background: var(--panel); color: var(--texto); border: 1px solid var(--borde);
+                   border-radius: 6px; padding: 5px 10px; font: inherit; cursor: pointer; }
+  button:hover { border-color: var(--acento); }
+  label.ctl { display: flex; align-items: center; gap: 6px; color: var(--tenue); }
+  input[type=range] { accent-color: var(--acento); }
+  #barra { flex: 1 1 240px; }
+  #paneles { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+             gap: 12px; padding: 12px 16px; }
+  .panel { background: var(--panel); border: 1px solid var(--borde); border-radius: 8px;
+           display: flex; flex-direction: column; min-width: 0; }
+  .titulo { display: flex; justify-content: space-between; gap: 8px; padding: 8px 12px;
+            border-bottom: 1px solid var(--borde); }
+  .titulo b { font-size: 15px; }
+  .titulo span { color: var(--tenue); font-variant-numeric: tabular-nums; }
+  .lienzo { position: relative; width: 100%; height: min(62vh, 80vw); }
+  .lienzo canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+  .soltar { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+            text-align: center; color: var(--tenue); border: 2px dashed var(--borde); margin: 12px;
+            border-radius: 8px; padding: 16px; }
+  .soltar.encima { border-color: var(--acento); color: var(--texto); }
+  .cargas { padding: 8px 12px 12px; }
+  .cargas .resumen { color: var(--tenue); margin-bottom: 6px; font-variant-numeric: tabular-nums; }
+  .fila { display: grid; grid-template-columns: 56px 1fr 64px; gap: 8px; align-items: center;
+          font-size: 12px; font-variant-numeric: tabular-nums; height: 16px; }
+  .fila .pista { background: #21262d; border-radius: 3px; height: 10px; overflow: hidden; }
+  .fila .lleno { height: 100%; border-radius: 3px; }
+  .fila .valor { text-align: right; color: var(--tenue); }
+  input[type=file] { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Barnes-Hut: quién calcula cada partícula</h1>
+  <button id="play">▶ Reproducir</button>
+  <input id="barra" type="range" min="0" max="0" value="0" aria-label="Cuadro">
+  <span id="paso">sin datos</span>
+  <label class="ctl">Velocidad
+    <select id="fps"><option>5</option><option selected>15</option><option>30</option><option>60</option></select> cuadros/s
+  </label>
+  <label class="ctl">Tamaño <input id="tam" type="range" min="1" max="4" value="2"></label>
+  <label class="ctl"><input id="girar" type="checkbox"> Girar solo</label>
+  <label class="ctl">Barras
+    <select id="modo"><option value="cuadro">desde el cuadro anterior</option><option value="acum">acumuladas</option></select>
+  </label>
+</header>
+
+<div id="paneles"></div>
+
+<script>
+"use strict";
+/* ---------------------------------------------------------------- colores por trabajador
+ * 16 colores bien distintos sobre fondo oscuro: hilo 0 = azul, 1 = naranja, etc. */
+const COLORES = ["#4e9af1", "#f28e2b", "#59c27c", "#e15759", "#b07aa1", "#edc948", "#76d7c4", "#ff9da7",
+                 "#9c755f", "#bab0ac", "#86bcb6", "#f1ce63", "#a0cbe8", "#ffbe7d", "#8cd17d", "#d4a6c8"];
+const color = k => COLORES[k % COLORES.length];
+
+/* ---------------------------------------------------------------- lectura del archivo
+ * Encabezado (56 bytes): "BHCU", int32 versión, N, trabajadores, cada; float32 dt; 32 bytes de etiqueta.
+ * Cuadro: int32 paso; float32 segundos[trabajadores]; float32 xyz[3N]; uint8 dueño[N]. */
+function leerCuadros(buf) {
+  const dv = new DataView(buf);
+  const marca = String.fromCharCode(...new Uint8Array(buf, 0, 4));
+  if (marca !== "BHCU") throw new Error("no es un archivo *_cuadros.bin");
+  const n = dv.getInt32(8, true), T = dv.getInt32(12, true), cada = dv.getInt32(16, true);
+  const dt = dv.getFloat32(20, true);
+  const etiqueta = new TextDecoder().decode(new Uint8Array(buf, 24, 32)).replace(/\0+$/, "");
+  const tam = 4 + 4 * T + 12 * n + n;
+  const total = Math.floor((buf.byteLength - 56) / tam);
+  const cuadros = [];
+  for (let c = 0, off = 56; c < total; c++, off += tam) {
+    const paso = dv.getInt32(off, true);
+    const seg = new Float32Array(buf.slice(off + 4, off + 4 + 4 * T));
+    const ini = off + 4 + 4 * T;
+    // Float32Array exige posiciones múltiplos de 4: si N no lo es, se copia el tramo.
+    const xyz = ini % 4 === 0 ? new Float32Array(buf, ini, 3 * n) : new Float32Array(buf.slice(ini, ini + 12 * n));
+    const dueno = new Uint8Array(buf, ini + 12 * n, n);
+    cuadros.push({ paso, seg, xyz, dueno });
+  }
+  // Segundos acumulados por trabajador hasta cada cuadro (para el modo "acumuladas").
+  const acum = new Float64Array(T);
+  for (const q of cuadros) { for (let k = 0; k < T; k++) acum[k] += q.seg[k]; q.acum = Float32Array.from(acum); }
+  return { n, T, cada, dt, etiqueta, cuadros, encuadre: encuadrar(cuadros[0].xyz, n) };
+}
+
+/* Centro y escala fijos, tomados del primer cuadro: así la cámara no salta entre cuadros.
+ * Centro = mediana de cada eje y radio = distancia que cubre al 90% de las partículas:
+ * con `corner` la vista se acerca al cúmulo (donde está el trabajo) y no al cubo vacío. */
+function encuadrar(xyz, n) {
+  const centro = [0, 1, 2].map(e => {
+    const v = new Float32Array(n);
+    for (let i = 0; i < n; i++) v[i] = xyz[3 * i + e];
+    return v.sort()[Math.floor(n / 2)];
+  });
+  const dist = new Float32Array(n);
+  for (let i = 0; i < n; i++)
+    dist[i] = Math.max(Math.abs(xyz[3 * i] - centro[0]), Math.abs(xyz[3 * i + 1] - centro[1]), Math.abs(xyz[3 * i + 2] - centro[2]));
+  const radio = dist.sort()[Math.floor(n * 0.9)] * 1.5 || 1;
+  return { centro, radio };
+}
+
+/* ---------------------------------------------------------------- estado común */
+const estado = { cuadro: 0, jugando: false, yaw: 0.6, pitch: 0.35, zoom: 1, ultimo: 0 };
+const paneles = [crearPanel("A"), crearPanel("B")];
+
+function crearPanel(nombre) {
+  const el = document.createElement("section");
+  el.className = "panel";
+  el.innerHTML = `
+    <div class="titulo"><b>Panel ${nombre}</b><span>—</span></div>
+    <div class="lienzo"><canvas></canvas>
+      <label class="soltar">Arrastra aquí un archivo *_cuadros.bin<br>o haz clic para elegirlo
+        <input type="file" accept=".bin"></label></div>
+    <div class="cargas"></div>`;
+  document.getElementById("paneles").appendChild(el);
+  const p = { el, datos: null, canvas: el.querySelector("canvas"), titulo: el.querySelector(".titulo"),
+              soltar: el.querySelector(".soltar"), cargas: el.querySelector(".cargas") };
+  el.querySelector("input").addEventListener("change", e => cargar(p, e.target.files[0]));
+  for (const t of ["dragenter", "dragover"]) p.soltar.addEventListener(t, e => { e.preventDefault(); p.soltar.classList.add("encima"); });
+  p.soltar.addEventListener("dragleave", () => p.soltar.classList.remove("encima"));
+  p.soltar.addEventListener("drop", e => { e.preventDefault(); p.soltar.classList.remove("encima"); cargar(p, e.dataTransfer.files[0]); });
+  arrastrarParaGirar(p.canvas);
+  return p;
+}
+
+function cargar(p, archivo) {
+  if (!archivo) return;
+  archivo.arrayBuffer().then(buf => {
+    try { p.datos = leerCuadros(buf); } catch (err) { alert(err.message); return; }
+    p.soltar.style.display = "none";
+    p.titulo.querySelector("b").textContent = p.datos.etiqueta || archivo.name;
+    p.titulo.querySelector("span").textContent = `N = ${p.datos.n.toLocaleString("es")} · ${p.datos.T} trabajadores`;
+    const max = Math.max(...paneles.filter(q => q.datos).map(q => q.datos.cuadros.length)) - 1;
+    const barra = document.getElementById("barra");
+    barra.max = max;
+    estado.cuadro = Math.min(estado.cuadro, max);
+    dibujarTodo();
+  });
+}
+
+/* ---------------------------------------------------------------- dibujo 3D (proyección propia) */
+function dibujarParticulas(p) {
+  const cv = p.canvas, dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth * dpr, h = cv.clientHeight * dpr;
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+  const g = cv.getContext("2d");
+  g.fillStyle = "#0d1117"; g.fillRect(0, 0, w, h);
+  const d = p.datos; if (!d) return;
+  const q = d.cuadros[Math.min(estado.cuadro, d.cuadros.length - 1)];
+  const { centro, radio } = d.encuadre;
+  const cy = Math.cos(estado.yaw), sy = Math.sin(estado.yaw), cp = Math.cos(estado.pitch), sp = Math.sin(estado.pitch);
+  const escala = (Math.min(w, h) / 2) / radio * estado.zoom;
+  const tam = +document.getElementById("tam").value * dpr;
+  g.globalAlpha = 0.75;
+  // Se pinta por trabajador: un solo fillStyle por grupo es mucho más rápido que uno por partícula.
+  for (let k = 0; k < d.T; k++) {
+    g.fillStyle = color(k);
+    for (let i = 0; i < d.n; i++) {
+      if (q.dueno[i] !== k) continue;
+      const x = q.xyz[3 * i] - centro[0], y = q.xyz[3 * i + 1] - centro[1], z = q.xyz[3 * i + 2] - centro[2];
+      const x1 = cy * x + sy * z, z1 = -sy * x + cy * z;          // giro alrededor de y
+      const y1 = cp * y - sp * z1;                                 // giro alrededor de x
+      g.fillRect(w / 2 + x1 * escala, h / 2 - y1 * escala, tam, tam);
+    }
+  }
+  g.globalAlpha = 1;
+}
+
+/* ---------------------------------------------------------------- barras de carga por trabajador */
+function dibujarCargas(p) {
+  const d = p.datos; if (!d) { p.cargas.innerHTML = ""; return; }
+  const q = d.cuadros[Math.min(estado.cuadro, d.cuadros.length - 1)];
+  const valores = document.getElementById("modo").value === "acum" ? q.acum : q.seg;
+  const max = Math.max(...valores) || 1, prom = valores.reduce((a, b) => a + b, 0) / d.T || 1;
+  const cuenta = new Array(d.T).fill(0);
+  for (let i = 0; i < d.n; i++) cuenta[q.dueno[i]]++;
+  let html = `<div class="resumen">segundos calculando fuerzas · desbalance (más lento / promedio) = <b>${(max / prom).toFixed(2)}×</b></div>`;
+  for (let k = 0; k < d.T; k++) {
+    html += `<div class="fila" title="${cuenta[k]} partículas"><span>${quien(d)} ${k}</span>
+      <div class="pista"><div class="lleno" style="width:${(100 * valores[k] / max).toFixed(1)}%;background:${color(k)}"></div></div>
+      <span class="valor">${(valores[k] * 1000).toFixed(1)} ms</span></div>`;
+  }
+  p.cargas.innerHTML = html;
+}
+
+// OpenMP reparte entre hilos; MPI entre rangos (procesos). La etiqueta del archivo lo dice.
+const quien = d => d.etiqueta.startsWith("mpi") ? "rango" : d.etiqueta.startsWith("mp") ? "proceso" : "hilo";
+
+function dibujarTodo() {
+  const conDatos = paneles.find(p => p.datos);
+  document.getElementById("barra").value = estado.cuadro;
+  if (conDatos) {
+    const d = conDatos.datos, q = d.cuadros[Math.min(estado.cuadro, d.cuadros.length - 1)];
+    document.getElementById("paso").textContent = `paso ${q.paso} · t = ${(q.paso * d.dt).toFixed(3)}`;
+  }
+  for (const p of paneles) { dibujarParticulas(p); dibujarCargas(p); }
+}
+
+/* ---------------------------------------------------------------- controles */
+function arrastrarParaGirar(cv) {
+  let x0 = 0, y0 = 0, activo = false;
+  cv.addEventListener("pointerdown", e => { activo = true; x0 = e.clientX; y0 = e.clientY; cv.setPointerCapture(e.pointerId); });
+  cv.addEventListener("pointerup", () => { activo = false; });
+  cv.addEventListener("pointermove", e => {
+    if (!activo) return;
+    estado.yaw += (e.clientX - x0) * 0.01; estado.pitch += (e.clientY - y0) * 0.01;
+    x0 = e.clientX; y0 = e.clientY; dibujarTodo();
+  });
+  cv.addEventListener("wheel", e => { e.preventDefault(); estado.zoom *= e.deltaY < 0 ? 1.1 : 1 / 1.1; dibujarTodo(); }, { passive: false });
+}
+
+const botonPlay = document.getElementById("play");
+botonPlay.addEventListener("click", () => {
+  estado.jugando = !estado.jugando;
+  botonPlay.textContent = estado.jugando ? "⏸ Pausa" : "▶ Reproducir";
+});
+document.getElementById("barra").addEventListener("input", e => { estado.cuadro = +e.target.value; dibujarTodo(); });
+for (const id of ["tam", "modo"]) document.getElementById(id).addEventListener("input", dibujarTodo);
+window.addEventListener("resize", dibujarTodo);
+window.addEventListener("keydown", e => { if (e.code === "Space" && e.target.tagName !== "SELECT") { e.preventDefault(); botonPlay.click(); } });
+
+function bucle(t) {
+  const fps = +document.getElementById("fps").value, max = +document.getElementById("barra").max;
+  if (document.getElementById("girar").checked) { estado.yaw += 0.004; dibujarTodo(); }
+  if (estado.jugando && max > 0 && t - estado.ultimo > 1000 / fps) {
+    estado.ultimo = t;
+    estado.cuadro = estado.cuadro >= max ? 0 : estado.cuadro + 1;
+    dibujarTodo();
+  }
+  requestAnimationFrame(bucle);
+}
+dibujarTodo();
+requestAnimationFrame(bucle);
+</script>
+</body>
+</html>

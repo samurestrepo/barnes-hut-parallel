@@ -44,3 +44,7 @@ Thumbs.db
 .env
 *.pem
 *.key
+
+# --- Grabaciones del visor (se regeneran con visor/grabar.sh) ---
+*_cuadros.bin
+salida/
