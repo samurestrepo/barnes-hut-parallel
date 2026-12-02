@@ -10,17 +10,17 @@ OMP_SCHEDULE="static" ./c_omp/bh_omp ...                          # cambia el re
 
 ## 1. Qué se paraleliza, por qué se puede y qué queda secuencial
 
-- **Fuerzas** (`c_omp/bh_omp.c:172`), el ≈ 90% del tiempo: `#pragma omp for schedule(runtime)`. Se puede porque cada partícula `i` solo **lee** el árbol y **escribe** su propia `ax[i], ay[i], az[i]`.
-- **Árbol** (`:130`): con las partículas ordenadas por Morton, cada subárbol es un tramo contiguo; un subárbol con más de N / (8 · hilos) partículas se vuelve una `task`. Se corta por **cantidad** y no por nivel: con `corner` el 95% de las partículas cae en una sola celda de nivel 2.
-- **Caja** (`:60`, `reduction(min/max)`), **códigos Morton** (`:79`) e **integración** (`:182`, `:190`): `parallel for`, cada partícula es independiente.
-- **Secuencial**: el `qsort` de los códigos (`:202`), el conteo previo de nodos (`:152`) y la lectura/escritura de archivos. Con N = 200 000 el `qsort` (0.45 s) y la lectura (0.41 s) son ≈ 2% del secuencial (45.5 s), pero con 16 hilos ya son ≈ 11% del total: lo paralelo se encoge y lo secuencial no (Amdahl).
+- **Fuerzas** (`c_omp/bh_omp.c:177`), el ≈ 90% del tiempo: `#pragma omp for schedule(runtime)`. Se puede porque cada partícula `i` solo **lee** el árbol y **escribe** su propia `ax[i], ay[i], az[i]`.
+- **Árbol** (`:135`): con las partículas ordenadas por Morton, cada subárbol es un tramo contiguo; un subárbol con más de N / (8 · hilos) partículas se vuelve una `task`. Se corta por **cantidad** y no por nivel: con `corner` el 95% de las partículas cae en una sola celda de nivel 2.
+- **Caja** (`:65`, `reduction(min/max)`), **códigos Morton** (`:84`) e **integración** (`:189`, `:197`): `parallel for`, cada partícula es independiente.
+- **Secuencial**: el `qsort` de los códigos (`:209`), el conteo previo de nodos (`:157`) y la lectura/escritura de archivos. Con N = 200 000 el `qsort` (0.45 s) y la lectura (0.41 s) son ≈ 2% del secuencial (45.5 s), pero con 16 hilos ya son ≈ 11% del total: lo paralelo se encoge y lo secuencial no (Amdahl).
 
 ## 2. Carreras y deadlocks: dónde podrían estar y cómo se evitaron
 
-- **Contador de nodos** (`:104`): varias tasks crean nodos a la vez. `#pragma omp atomic capture` lee y aumenta `n_nodos` en una sola operación; sin él, dos tasks tomarían el mismo índice y una pisaría el nodo de la otra.
-- **`realloc` dentro de las tasks**: evitado. Antes de repartir se cuentan los nodos y se reserva todo (`:152`); si un hilo hiciera `realloc`, otro seguiría escribiendo en la memoria vieja.
-- **Masa de un nodo antes de que terminen sus hijos**: `#pragma omp taskwait` (`:134`) antes de `resumir_interno`.
-- **Integrar con fuerzas a medio calcular**: la barrera implícita al cerrar el `parallel` de fuerzas (`:177`). El `nowait` del `for` (`:172`) solo quita la barrera interna para que cada hilo mida cuándo terminó SU parte.
+- **Contador de nodos** (`:109`): varias tasks crean nodos a la vez. `#pragma omp atomic capture` lee y aumenta `n_nodos` en una sola operación; sin él, dos tasks tomarían el mismo índice y una pisaría el nodo de la otra.
+- **`realloc` dentro de las tasks**: evitado. Antes de repartir se cuentan los nodos y se reserva todo (`:157`); si un hilo hiciera `realloc`, otro seguiría escribiendo en la memoria vieja.
+- **Masa de un nodo antes de que terminen sus hijos**: `#pragma omp taskwait` (`:139`) antes de `resumir_interno`.
+- **Integrar con fuerzas a medio calcular**: la barrera implícita al cerrar el `parallel` de fuerzas (`:184`). El `nowait` del `for` (`:177`) solo quita la barrera interna para que cada hilo mida cuándo terminó SU parte.
 - **Contadores por hilo** (`segundos`, `interacciones`, `construidas`): cada hilo escribe solo la casilla `[omp_get_thread_num()]`, sin carrera.
 - **Deadlocks**: no hay candados ni esperas cruzadas, así que no puede haberlos. Prueba de que no hay carreras: las salidas con 1 y con 8 hilos son idénticas byte a byte.
 
@@ -28,9 +28,9 @@ OMP_SCHEDULE="static" ./c_omp/bh_omp ...                          # cambia el re
 
 | Perilla | Dónde | Qué cambia |
 | --- | --- | --- |
-| reparto de fuerzas | `OMP_SCHEDULE="static"`, `"dynamic,64"`, `"guided"`; defecto en `c_omp/bh_omp.c:25-26` | `static` con `corner` (8 hilos, 100 pasos): un hilo hace 2.8× más interacciones y el total sube de 4.64 a 6.73 s |
-| hilos | `--workers K` (`:44`) | más hilos que núcleos = sobresuscripción |
-| corte de tasks | `FACTOR_CORTE` (`:30`), recompilar | más grande = más tasks, más pequeñas |
+| reparto de fuerzas | `OMP_SCHEDULE="static"`, `"dynamic,64"`, `"guided"`; defecto en `c_omp/bh_omp.c:27-28` | `static` con `corner` (8 hilos, 100 pasos): un hilo hace 2.8× más interacciones y el total sube de 4.64 a 6.73 s |
+| hilos | `--workers K` (`:48`) | más hilos que núcleos = sobresuscripción |
+| corte de tasks | `FACTOR_CORTE` (`:32`), recompilar | más grande = más tasks, más pequeñas |
 | θ | `--theta` (defecto 0.5 en `c_core/bh_io.c`, `leer_parametros`) | θ = 1.0: menos celdas abiertas, más rápido y menos preciso; no explota (la celda propia se abre siempre, `c_core/bh_fuerzas.c:49`) |
 | hojas, bits Morton | `HOJA_MAX`, `BITS_EJE` en `c_core/bh_core.h` | tamaño del árbol |
 | dt, ε | `--dt`, `--eps` | con `corner`/`clusters` usar dt = 2.5e-4 |
