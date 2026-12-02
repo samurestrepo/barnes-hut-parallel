@@ -327,6 +327,7 @@ def grabar_cuadro(g, paso, locales, n_total, segundos_fuerzas):
 def simular(locales, n_total, a, tiempos, cuenta):
     """Leapfrog KDK. Devuelve (acc0 en el 0, partículas locales al final)."""
     g = Grabador(a.out, n_total, P, a.dt, f"mpi {a.particion}", escribe=(RANGO == 0))
+    g.cada = comm.bcast(g.cada, root=0)  # SINCRONIZACIÓN: todos usan la K del 0, aunque CUADROS no llegue a los demás
     locales, codigos, caja = redistribuir(locales, a.particion, tiempos)
     inicio = time.perf_counter()
     acc = fuerzas_locales(locales, codigos, caja, a, tiempos, cuenta)
