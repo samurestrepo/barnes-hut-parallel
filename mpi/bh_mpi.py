@@ -42,6 +42,8 @@ sys.path.insert(0, str(RAIZ / "py_core"))
 import bh_core as bh  # noqa: E402  (también pone common/ en sys.path)
 from directo import FASES, escribir_salidas  # noqa: E402
 from fisica import leer_particulas  # noqa: E402
+sys.path.insert(0, str(RAIZ / "visor"))
+from cuadros import Grabador  # noqa: E402  (CUADROS=K graba la simulación para visor/visor.html)
 
 # ----------------------------------------------------------------- perillas de la demo
 PARTICION = "cantidad"  # --particion: cantidad = N/P partículas por rango (Morton);
@@ -307,12 +309,32 @@ def juntar_en_orden_original(filas, indices, n_total):
 
 # ----------------------------------------------------------------- simulación
 
+def grabar_cuadro(g, paso, locales, n_total, segundos_fuerzas):
+    """Junta en el 0 posición + rango dueño de cada partícula y escribe un cuadro del visor.
+    SINCRONIZACIÓN: son colectivas. Todos los rangos deben llamarla en el MISMO paso;
+    por eso la condición g.toca(paso) depende solo del paso, nunca del rango (si solo
+    el 0 entrara aquí, se quedaría esperando en el Gatherv: deadlock)."""
+    if not g.toca(paso):
+        return
+    dueno = np.full((len(locales), 1), RANGO, dtype=np.float64)
+    filas = np.hstack([locales[:, 0:3], dueno])
+    todas = juntar_en_orden_original(filas, locales[:, 7].astype(np.int64), n_total)
+    segundos = comm.gather(segundos_fuerzas, root=0)
+    if RANGO == 0:
+        g.escribir(paso, todas[:, 0:3], todas[:, 3].astype(np.uint8), segundos)
+
+
 def simular(locales, n_total, a, tiempos, cuenta):
     """Leapfrog KDK. Devuelve (acc0 en el 0, partículas locales al final)."""
+    g = Grabador(a.out, n_total, P, a.dt, f"mpi {a.particion}", escribe=(RANGO == 0))
+    g.cada = comm.bcast(g.cada, root=0)  # SINCRONIZACIÓN: todos usan la K del 0, aunque CUADROS no llegue a los demás
     locales, codigos, caja = redistribuir(locales, a.particion, tiempos)
+    inicio = time.perf_counter()
     acc = fuerzas_locales(locales, codigos, caja, a, tiempos, cuenta)
+    segundos_fuerzas = time.perf_counter() - inicio   # solo para el visor: trabajo de este rango
     acc0 = juntar_en_orden_original(acc, locales[:, 7].astype(np.int64), n_total)
-    for _ in range(a.steps):
+    grabar_cuadro(g, 0, locales, n_total, segundos_fuerzas)
+    for paso in range(1, a.steps + 1):
         inicio = time.perf_counter()
         vel = locales[:, 3:6]  # vista: kick y drift cambian `locales` en su sitio
         bh.medio_kick(vel, acc, a.dt)
@@ -320,10 +342,14 @@ def simular(locales, n_total, a, tiempos, cuenta):
         tiempos["integracion"] += time.perf_counter() - inicio
         # Las partículas se movieron: nuevo reparto (con su velocidad) y nuevo árbol.
         locales, codigos, caja = redistribuir(locales, a.particion, tiempos)
+        inicio = time.perf_counter()
         acc = fuerzas_locales(locales, codigos, caja, a, tiempos, cuenta)
+        segundos_fuerzas += time.perf_counter() - inicio
         inicio = time.perf_counter()
         bh.medio_kick(locales[:, 3:6], acc, a.dt)
         tiempos["integracion"] += time.perf_counter() - inicio
+        grabar_cuadro(g, paso, locales, n_total, segundos_fuerzas)
+    g.cerrar()
     return acc0, locales
 
 
