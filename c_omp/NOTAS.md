@@ -93,3 +93,13 @@ Lectura: con `corner` y `static`, un hilo hace 2.8× más interacciones que otro
 - El hallazgo de `/mnt/c`: la E/S secuencial también es parte de Amdahl.
 
 **Dudas abiertas:** ninguna.
+
+## Visor de la simulación (presentación) — 2026-12-01
+
+**Archivos:** `c_omp/cuadros.h`, `c_omp/cuadros.c` (nuevos), `c_omp/bh_omp.c` (≈30 líneas), `c_omp/Makefile`; carpeta nueva `visor/` (`visor.html`, `grabar.sh`, `cuadros.py`, `mpi_cuadros.patch`, `LEEME.md`).
+
+**Qué hace:** con `CUADROS=K`, cada K pasos guarda la posición de cada partícula y el hilo que calculó su fuerza (`dueno[i] = yo` dentro del `for` de `fuerzas_omp`), más los segundos de fuerzas de cada hilo. `visor/visor.html` lo reproduce sin internet, dos corridas lado a lado.
+
+**Decisiones:** variable de entorno y no opción de CLI, para no tocar `leer_parametros` de `c_core` ni el contrato. Sin `CUADROS` el programa es idéntico (`final.txt` igual byte a byte con y sin grabar; verificador PASA todo con 4 hilos). La escritura es secuencial, entre pasos, y su tiempo se descuenta del total. `dueno[i]` no tiene carrera: cada `i` lo escribe un solo hilo. El nombre del reparto quita la marca `omp_sched_monotonic` que trae `OMP_SCHEDULE=static`.
+
+**Para la sustentación:** con `static` cada hilo recibe un tramo contiguo en orden Morton = una región del espacio, por eso se ven bloques de color; con `dynamic,64` los trozos de 64 se reparten a quien termine primero y los colores se mezclan.
