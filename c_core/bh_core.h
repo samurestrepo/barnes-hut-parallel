@@ -95,6 +95,8 @@ uint64_t codigo_morton(double x, double y, double z, Caja caja);
 void     calcular_codigos(Particulas *p, Caja caja);
 void     ordenar_por_morton(Particulas *p);
 void     construir_arbol(Arbol *a, const Particulas *p, Caja caja);
+extern int hojas_con_theta;          /* CRITERIO_HOJA=theta (post-sustentación); 0 por defecto */
+void     leer_criterio_hoja(void);
 long     aceleracion_de(const Arbol *a, const Particulas *p, int i, double theta, double eps,
                         double *ax, double *ay, double *az);   /* devuelve las interacciones sumadas */
 void     calcular_aceleraciones(const Arbol *a, Particulas *p, double theta, double eps);

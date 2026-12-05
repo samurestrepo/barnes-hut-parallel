@@ -5,6 +5,8 @@
  * Criterio de apertura: una celda de lado L a distancia d del centro de masa se trata
  * como UNA partícula si L / d < θ. Con θ = 0 nunca se aproxima: es la suma directa. */
 #include <math.h>
+#include <stdlib.h>
+#include <string.h>
 #include "bh_core.h"
 
 /* Suma a (ax, ay, az) la atracción de una masa mj desplazada (dx, dy, dz) desde la partícula. */
@@ -21,6 +23,17 @@ static void sumar_atraccion(double dx, double dy, double dz, double mj, double e
 static int celda_contiene(const Arbol *a, int k, double x, double y, double z) {
     return fabs(x - a->cx[k]) <= a->mitad[k] && fabs(y - a->cy[k]) <= a->mitad[k]
         && fabs(z - a->cz[k]) <= a->mitad[k];
+}
+
+/* Post-sustentación: con CRITERIO_HOJA=theta las hojas también pasan por el criterio θ
+ * (una hoja lejana cuenta como UNA masa en su centro de masa), igual que py_core/.
+ * Por defecto (0) las hojas se suman siempre partícula por partícula, como se entregó.
+ * Se fija una sola vez en main (leer_criterio_hoja) y después solo se lee: sin carreras. */
+int hojas_con_theta = 0;
+
+void leer_criterio_hoja(void) {
+    const char *v = getenv("CRITERIO_HOJA");
+    hojas_con_theta = (v != NULL && strcmp(v, "theta") == 0);
 }
 
 /* Hoja: se suman sus partículas una por una, saltándose a la propia i. */
@@ -46,13 +59,20 @@ long aceleracion_de(const Arbol *a, const Particulas *p, int i, double theta, do
     pila[tope++] = 0;                                       /* la raíz */
     while (tope > 0) {
         int k = pila[--tope];
-        if (a->es_hoja[k]) { interacciones += sumar_hoja(a, k, p, i, eps2, ax, ay, az); continue; }
+        if (a->es_hoja[k] && !hojas_con_theta) {              /* por defecto: hoja siempre abierta */
+            interacciones += sumar_hoja(a, k, p, i, eps2, ax, ay, az);
+            continue;
+        }
         double dx = a->cmx[k] - xi, dy = a->cmy[k] - yi, dz = a->cmz[k] - zi;
         double distancia = sqrt(dx * dx + dy * dy + dz * dz);
         double lado = 2.0 * a->mitad[k];
         if (!celda_contiene(a, k, xi, yi, zi) && lado < theta * distancia) {
             sumar_atraccion(dx, dy, dz, a->masa[k], eps2, ax, ay, az);   /* lejos: una sola masa */
             interacciones++;
+            continue;
+        }
+        if (a->es_hoja[k]) {                                /* CRITERIO_HOJA=theta: hoja cercana */
+            interacciones += sumar_hoja(a, k, p, i, eps2, ax, ay, az);
             continue;
         }
         for (int o = 0; o < 8; o++) {                       /* cerca: se abre la celda */

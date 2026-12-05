@@ -5,7 +5,9 @@
  *   python common/verify.py correr --cmd "./c_core/bh"
  *
  * Perillas: θ, ε y dt por CLI (ver CONTRATO.md). HOJA_MAX y BITS_EJE en bh_core.h.
- * --directa usa la suma O(N²) en vez del árbol: sirve para depurar. */
+ * --directa usa la suma O(N²) en vez del árbol: sirve para depurar.
+ * CRITERIO_HOJA=theta ./c_core/bh ...  aplica θ también a las hojas, como py_core/
+ * (añadido post-sustentación, ver ADICIONAL_POST_SUSTENTACION.md). */
 #include <stdio.h>
 #include "bh_core.h"
 
@@ -42,6 +44,7 @@ static void paso(Particulas *p, Arbol *arbol, const Parametros *par, Tiempos *t)
 
 int main(int argc, char **argv) {
     Parametros par = leer_parametros(argc, argv);
+    leer_criterio_hoja();   /* post-sustentación: CRITERIO_HOJA=theta aplica θ también a las hojas */
     Tiempos t = {0};
     Arbol arbol = {0};   /* vacío: crecer_arbol reserva en el primer uso */
     double inicio = reloj();
@@ -57,8 +60,8 @@ int main(int argc, char **argv) {
     t.total = reloj() - inicio;   /* comunicacion = 0: un solo proceso */
     escribir_estado_final(par.salida, &p);
     escribir_tiempos(par.salida, &t);
-    printf("N = %d, pasos = %d, theta = %g, nodos = %d, total = %.3f s\n",
-           p.n, par.pasos, par.theta, arbol.n_nodos, t.total);
+    printf("N = %d, pasos = %d, theta = %g, hojas = %s, nodos = %d, total = %.3f s\n",
+           p.n, par.pasos, par.theta, hojas_con_theta ? "theta" : "abiertas", arbol.n_nodos, t.total);
     liberar_arbol(&arbol);
     liberar_particulas(&p);
     return 0;
