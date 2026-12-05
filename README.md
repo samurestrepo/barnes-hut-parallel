@@ -41,6 +41,10 @@ python common/gen.py --dist uniform --n 20000 --seed 42
 
 Work in progress (November 2026). Each implementation is developed on its own branch (`impl/<name>`) and merged into `main` once it passes the verifier.
 
+## After the presentation
+
+[`ADICIONAL_POST_SUSTENTACION.md`](ADICIONAL_POST_SUSTENTACION.md) (added after the 3 Dec 2026 presentation, in Spanish): CUDA in the cross-version comparison, and C vs Python with the same opening criterion (`CRITERIO_HOJA=theta`).
+
 ## Authors
 
 - Samuel Restrepo Ramírez
